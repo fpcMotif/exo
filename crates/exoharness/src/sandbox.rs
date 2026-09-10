@@ -728,7 +728,7 @@ impl ManagedSandboxBackend for CliContainerSandboxBackend {
             match find_running_warm_sandbox(&self.container_bin, self.cli, &request).await? {
                 Some(name) => (name, false),
                 None => (
-                    create_unique_warm_sandbox(&self.container_bin, &request).await?,
+                    create_unique_warm_sandbox(&self.container_bin, self.cli, &request).await?,
                     true,
                 ),
             };
@@ -805,7 +805,7 @@ impl ManagedSandboxBackend for CliContainerSandboxBackend {
             schedule_cleanup_named_container(self.container_bin.clone(), self.cli, entry.name);
         }
 
-        let name = create_unique_warm_sandbox(&self.container_bin, &request).await?;
+        let name = create_unique_warm_sandbox(&self.container_bin, self.cli, &request).await?;
         {
             let mut warm_sandboxes = self.warm_sandboxes.lock().await;
             warm_sandboxes.insert(
@@ -1320,6 +1320,7 @@ async fn touch_warm_sandbox(
 
 async fn create_named_warm_sandbox(
     container_bin: &Path,
+    cli: ContainerCliFlavor,
     request: &SandboxRequest,
     name: &str,
 ) -> Result<()> {
@@ -1358,7 +1359,10 @@ async fn create_named_warm_sandbox(
     process.args(WARM_SANDBOX_KEEPALIVE_ARGV);
     process.kill_on_drop(true);
 
-    let output = process.output().await?;
+    let output = process
+        .output()
+        .await
+        .with_context(|| missing_container_cli_message(cli, container_bin))?;
     if !output.status.success() {
         let stderr = render_command_error(&output.stderr);
         return Err(anyhow!("failed to start warm sandbox {}: {}", name, stderr));
@@ -1369,11 +1373,12 @@ async fn create_named_warm_sandbox(
 
 async fn create_unique_warm_sandbox(
     container_bin: &Path,
+    cli: ContainerCliFlavor,
     request: &SandboxRequest,
 ) -> Result<String> {
     for _ in 0..4 {
         let name = new_warm_container_name(request.sandbox_id.as_str());
-        match create_named_warm_sandbox(container_bin, request, &name).await {
+        match create_named_warm_sandbox(container_bin, cli, request, &name).await {
             Ok(()) => return Ok(name),
             Err(err) if is_already_exists_error(&err.to_string()) => continue,
             Err(err) => return Err(err),
@@ -1564,7 +1569,7 @@ async fn ensure_warm_sandbox_ready(
             {
                 Some(name) => (name, false),
                 None => (
-                    create_unique_warm_sandbox(container_bin, request).await?,
+                    create_unique_warm_sandbox(container_bin, cli, request).await?,
                     true,
                 ),
             };
@@ -1584,7 +1589,7 @@ async fn ensure_warm_sandbox_ready(
             {
                 Some(name) => (name, false),
                 None => (
-                    create_unique_warm_sandbox(container_bin, request).await?,
+                    create_unique_warm_sandbox(container_bin, cli, request).await?,
                     true,
                 ),
             };
@@ -1613,7 +1618,7 @@ async fn ensure_warm_sandbox_ready(
         match find_running_warm_sandbox(container_bin, cli, request).await? {
             Some(name) => (name, false),
             None => (
-                create_unique_warm_sandbox(container_bin, request).await?,
+                create_unique_warm_sandbox(container_bin, cli, request).await?,
                 true,
             ),
         };
@@ -2144,13 +2149,25 @@ where
     let mut command = Command::new(container_bin);
     command.args(&args).kill_on_drop(true);
     match time::timeout(timeout, command.output()).await {
-        Ok(output) => Ok(output?),
+        // A missing CLI surfaces here as a bare ENOENT, which reads as a lost
+        // file rather than an uninstalled container runtime.
+        Ok(output) => output.with_context(|| container_cli_hint(container_bin)),
         Err(_) => Err(anyhow!(
             "container {} timed out after {}s",
             display_args,
             timeout.as_secs()
         )),
     }
+}
+
+/// The install hint for a container binary, named by its own file name because
+/// the admin helper is shared by both CLI flavors.
+fn container_cli_hint(container_bin: &Path) -> String {
+    let flavor = match container_bin.file_name().and_then(|name| name.to_str()) {
+        Some("container") => ContainerCliFlavor::AppleContainer,
+        _ => ContainerCliFlavor::Docker,
+    };
+    missing_container_cli_message(flavor, container_bin)
 }
 
 fn is_missing_container_error(stderr: &str) -> bool {
