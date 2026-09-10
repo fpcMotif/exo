@@ -26,17 +26,27 @@ import {
 
 const PI_BIN = "pi";
 const DEFAULT_PROVIDER = "openai";
+// pi calls the ChatGPT-subscription provider `openai-codex`, and reads its
+// bearer token from the same `<PROVIDER>_API_KEY` variable as a metered key.
+const CHATGPT_PROVIDER = "openai-codex";
 const PROVIDER_KEY_VARIABLES: Record<string, string> = {
   openai: "OPENAI_API_KEY",
+  "openai-codex": "OPENAI_CODEX_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
   google: "GEMINI_API_KEY",
 };
 
-// exo names a model on its own; `provider/model` selects one explicitly.
-function splitModelReference(reference: string): [string, string] {
+// exo names a model on its own; `provider/model` selects one explicitly. A
+// ChatGPT login has only one provider that can spend it, so it sets the default.
+function splitModelReference(
+  reference: string,
+  binding: ResolvedLlmBinding,
+): [string, string] {
+  const fallback =
+    binding.authMode === "chatgpt" ? CHATGPT_PROVIDER : DEFAULT_PROVIDER;
   const slash = reference.indexOf("/");
   return slash === -1
-    ? [DEFAULT_PROVIDER, reference]
+    ? [fallback, reference]
     : [reference.slice(0, slash), reference.slice(slash + 1)];
 }
 
@@ -48,8 +58,14 @@ function systemPrompt(context: TurnContext): string | null {
   return instructions || null;
 }
 
-function piCommand(context: TurnContext): string[] {
-  const [provider, model] = splitModelReference(context.agentConfig.model);
+function piCommand(
+  context: TurnContext,
+  binding: ResolvedLlmBinding,
+): string[] {
+  const [provider, model] = splitModelReference(
+    context.agentConfig.model,
+    binding,
+  );
   const command = [
     PI_BIN,
     "--mode",
@@ -66,12 +82,13 @@ function piCommand(context: TurnContext): string[] {
   return command;
 }
 
-// The key comes from exo's binding rather than the env.
+// The key comes from exo's binding rather than the env. For a ChatGPT login
+// that key is the OAuth access token, which exo refreshes before the turn.
 function piEnv(
   context: TurnContext,
   binding: ResolvedLlmBinding,
 ): Record<string, string> {
-  const [provider] = splitModelReference(context.agentConfig.model);
+  const [provider] = splitModelReference(context.agentConfig.model, binding);
   const env = pickEnv((key) => key.startsWith("PI_"));
   const keyVariable = PROVIDER_KEY_VARIABLES[provider];
   if (keyVariable && binding.apiKey) {
@@ -217,7 +234,7 @@ const harness = defineHarness({
 
     const binding = await resolveLlmBinding(context);
     const process = await context.startSandboxProcess({
-      command: piCommand(context),
+      command: piCommand(context, binding),
       env: piEnv(context, binding),
     });
 

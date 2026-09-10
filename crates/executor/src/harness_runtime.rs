@@ -48,14 +48,21 @@ impl RouterModelClient {
 #[async_trait]
 impl ModelClient for RouterModelClient {
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
+        // The ChatGPT backend answers only over SSE ("Stream must be set to
+        // true"), so a non-streaming call folds the stream into one response.
+        if is_chatgpt_request(&request) {
+            let mut stream = self.complete_stream(request).await?;
+            while stream.next_chunk().await?.is_some() {}
+            return stream.finish().await;
+        }
         let config = resolve_runtime_config(&request, self.env.as_ref())?;
         let format = config.format;
         let router = build_router(&request, format, &config)?;
         let universal_request = build_universal_request(&request, false)?;
-        let payload = serialize_request(format, &universal_request)?;
+        let payload = serialize_request(format, &universal_request, is_chatgpt_request(&request))?;
         let route = resolve_provider_route(&router, &request.model, format)?;
         let (prepared, _router_metadata) = router.create_request(payload, format, &route).await?;
-        let body = router.complete(prepared, &ClientHeaders::new()).await?;
+        let body = router.complete(prepared, &chatgpt_headers(&request)).await?;
         let provider_cost_usd = extract_provider_cost(&body);
         let response = lingua::response_to_universal(body)?;
         let mut model_response = normalize_model_response(response)?;
@@ -68,13 +75,13 @@ impl ModelClient for RouterModelClient {
         let format = config.format;
         let router = build_router(&request, format, &config)?;
         let universal_request = build_universal_request(&request, true)?;
-        let payload = serialize_request(format, &universal_request)?;
+        let payload = serialize_request(format, &universal_request, is_chatgpt_request(&request))?;
         let route = resolve_provider_route(&router, &request.model, format)?;
         let (prepared, _router_metadata) = router
             .create_stream_request(payload, format, &route)
             .await?;
         let raw_stream = router
-            .complete_stream(prepared, &ClientHeaders::new(), None)
+            .complete_stream(prepared, &chatgpt_headers(&request), None)
             .await?;
         Ok(Box::new(RouterModelResponseStream {
             raw: Box::pin(raw_stream),
@@ -413,12 +420,49 @@ mod tests {
     #[test]
     fn responses_stream_request_does_not_include_chat_usage_stream_option() {
         let request = build_universal_request(&model_request(), true).unwrap();
-        let serialized = serialize_request(ProviderFormat::Responses, &request).unwrap();
+        let serialized = serialize_request(ProviderFormat::Responses, &request, false).unwrap();
         let payload: SerializedResponsesStreamRequest =
             lingua_json::from_slice(&serialized).unwrap();
 
         assert_eq!(payload.stream, Some(true));
         assert!(payload.stream_options.is_none());
+    }
+
+    #[test]
+    fn chatgpt_requests_turn_response_storage_off() {
+        let universal = build_universal_request(&model_request(), true).unwrap();
+        let serialized = serialize_request(ProviderFormat::Responses, &universal, true).unwrap();
+        let payload: lingua_json::Value = lingua_json::from_slice(&serialized).unwrap();
+        assert_eq!(
+            payload.get("store"),
+            Some(&lingua_json::Value::Bool(false)),
+            "the ChatGPT backend rejects a request that omits store=false"
+        );
+
+        let plain = serialize_request(ProviderFormat::Responses, &universal, false).unwrap();
+        let payload: lingua_json::Value = lingua_json::from_slice(&plain).unwrap();
+        assert!(payload.get("store").is_none());
+    }
+
+    #[test]
+    fn a_chatgpt_base_url_selects_the_subscription_path() {
+        let mut request = model_request();
+        assert!(!is_chatgpt_request(&request));
+        request.base_url = Some("https://chatgpt.com/backend-api/codex".to_string());
+        assert!(is_chatgpt_request(&request));
+    }
+
+    #[test]
+    fn reads_the_account_id_out_of_a_chatgpt_token() {
+        use base64::Engine as _;
+
+        let claims = lingua_json::json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct_1" },
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let token = format!("header.{payload}.signature");
+        assert_eq!(chatgpt_account_id(&token).as_deref(), Some("acct_1"));
+        assert!(chatgpt_account_id("not-a-jwt").is_none());
     }
 
     #[test]
@@ -482,7 +526,7 @@ mod tests {
     #[test]
     fn chat_completions_stream_request_includes_lingua_usage_stream_option() {
         let request = build_universal_request(&model_request(), true).unwrap();
-        let serialized = serialize_request(ProviderFormat::ChatCompletions, &request).unwrap();
+        let serialized = serialize_request(ProviderFormat::ChatCompletions, &request, false).unwrap();
         let payload: SerializedChatStreamRequest = lingua_json::from_slice(&serialized).unwrap();
 
         assert_eq!(payload.stream, Some(true));
@@ -565,11 +609,63 @@ mod tests {
     }
 }
 
-fn serialize_request(format: ProviderFormat, request: &UniversalRequest) -> Result<Bytes> {
+fn serialize_request(
+    format: ProviderFormat,
+    request: &UniversalRequest,
+    chatgpt: bool,
+) -> Result<Bytes> {
     let adapter = adapter_for_format(format)
         .ok_or_else(|| anyhow::anyhow!("unsupported provider format for request: {format}"))?;
-    let payload = adapter.request_from_universal(request)?;
+    let mut payload = adapter.request_from_universal(request)?;
+    // The ChatGPT backend takes a narrower request than the API platform: it
+    // keeps no response state ("Store must be set to false"), and rejects
+    // `metadata` and `max_output_tokens` whatever their value.
+    if chatgpt && let Some(object) = payload.as_object_mut() {
+        object.insert("store".to_string(), lingua_json::Value::Bool(false));
+        object.remove("metadata");
+        object.remove("max_output_tokens");
+    }
     Ok(Bytes::from(lingua_json::to_vec(&payload)?))
+}
+
+/// A binding created by `exo login chatgpt` points at the ChatGPT backend, which
+/// speaks the Responses API but wants a Codex-style client.
+fn is_chatgpt_request(request: &ModelRequest) -> bool {
+    request
+        .base_url
+        .as_deref()
+        .is_some_and(|url| url.contains("chatgpt.com"))
+}
+
+fn chatgpt_headers(request: &ModelRequest) -> ClientHeaders {
+    let mut headers = ClientHeaders::new();
+    if !is_chatgpt_request(request) {
+        return headers;
+    }
+    headers.insert_if_allowed("openai-beta", "responses=experimental");
+    headers.insert_if_allowed("originator", "exo");
+    headers.insert_if_allowed("session_id", exoharness::Uuid7::now().to_string());
+    if let Some(account_id) = request.api_key.as_deref().and_then(chatgpt_account_id) {
+        headers.insert_if_allowed("chatgpt-account-id", account_id);
+    }
+    headers
+}
+
+/// The ChatGPT account id is a claim inside the access token. The backend can
+/// infer it, but a multi-account login needs it spelled out.
+fn chatgpt_account_id(access_token: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    let payload = access_token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: lingua_json::Value = lingua_json::from_slice(&decoded).ok()?;
+    claims
+        .get("https://api.openai.com/auth")?
+        .get("chatgpt_account_id")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Some providers (e.g. OpenRouter) report the authoritative dollar cost of a

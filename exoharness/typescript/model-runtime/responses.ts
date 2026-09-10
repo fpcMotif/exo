@@ -20,6 +20,7 @@ import type {
   ResponseCreateParamsNonStreaming,
   ResponseCreateParamsStreaming,
   ResponseInput,
+  ResponseOutputItem,
   ResponseStreamEvent,
   Tool,
 } from "openai/resources/responses/responses";
@@ -61,12 +62,16 @@ export interface ResponsesRuntimeOptions {
   organization?: string;
   project?: string;
   braintrust?: NativeBraintrustOptions | null;
+  /** ChatGPT subscription auth: extra headers, and no server-side storage. */
+  chatgpt?: boolean;
 }
 
 export interface ResponsesModelBinding {
   model?: string;
   apiKey?: string;
   baseUrl?: string | null;
+  /** "chatgpt" when the credential came from `exo login chatgpt`. */
+  authMode?: "key" | "chatgpt";
 }
 
 export interface NativeResponsesRequest {
@@ -126,9 +131,11 @@ interface NativeLlmTraceOptions extends NativeTraceOptions {
 
 export class ResponsesRuntime implements ResponsesRuntimeLike {
   private readonly client: OpenAI;
+  private readonly chatgpt: boolean;
 
   constructor(options: ResponsesRuntimeOptions = {}) {
     ensureBraintrustLogger(options.braintrust ?? null);
+    this.chatgpt = options.chatgpt === true;
     // wrapOpenAI auto-instruments chat.completions/responses calls with a
     // braintrust LLM span. Also covers the OpenRouter path (same OpenAI client,
     // just a different base URL) — braintrust's wrapOpenRouter is for their
@@ -139,6 +146,9 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
         baseURL: options.baseURL,
         organization: options.organization,
         project: options.project,
+        defaultHeaders: this.chatgpt
+          ? chatGptHeaders(options.apiKey)
+          : undefined,
       }),
     );
   }
@@ -157,12 +167,16 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
     agentConfig: AgentConfig | undefined,
     binding: ResponsesModelBinding,
   ): ResponsesRuntime {
+    const chatgpt = isChatGptBinding(binding);
     return new ResponsesRuntime({
       apiKey: binding.apiKey,
       baseURL: binding.baseUrl ?? undefined,
-      organization: process.env.OPENAI_ORG_ID,
-      project: process.env.OPENAI_PROJECT,
+      // The ChatGPT backend authenticates the account from the token, and
+      // rejects the API-platform org/project headers.
+      organization: chatgpt ? undefined : process.env.OPENAI_ORG_ID,
+      project: chatgpt ? undefined : process.env.OPENAI_PROJECT,
       braintrust: braintrustOptionsFromAgentConfig(agentConfig),
+      chatgpt,
     });
   }
 
@@ -233,7 +247,9 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
     request: NativeResponsesRequest,
     options: NativeLlmTraceOptions,
   ): Promise<Response> {
-    if (options.streamed) {
+    // The ChatGPT backend answers only over SSE ("Stream must be set to true"),
+    // so a non-streaming caller still streams and takes the final response.
+    if (options.streamed || this.chatgpt) {
       return this.completeStreamRaw(
         buildStreamingBody(request),
         options.handlers,
@@ -245,7 +261,20 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
   private async completeRaw(
     body: ResponseCreateParamsNonStreaming,
   ): Promise<Response> {
-    return this.client.responses.create(body);
+    return this.client.responses.create(this.forAuthMode(body));
+  }
+
+  // The ChatGPT backend takes a narrower request than the API platform: it
+  // keeps no response state, and rejects `metadata` and `max_output_tokens`
+  // outright — a null value fails the same way a number does.
+  private forAuthMode<
+    T extends ResponseCreateParamsNonStreaming | ResponseCreateParamsStreaming,
+  >(body: T): T {
+    if (!this.chatgpt) {
+      return body;
+    }
+    const { metadata: _metadata, max_output_tokens: _maxOutputTokens, ...rest } = body;
+    return { ...rest, store: false } as T;
   }
 
   private async completeStreamRaw(
@@ -256,7 +285,8 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
     let sawFirstChunk = false;
     let ttftMs: number | null = null;
     let finalResponse: Response | null = null;
-    const stream = await this.client.responses.create(body);
+    const streamedItems: ResponseOutputItem[] = [];
+    const stream = await this.client.responses.create(this.forAuthMode(body));
 
     for await (const event of stream) {
       if (!sawFirstChunk) {
@@ -268,6 +298,8 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
       await handlers.onStreamEvent?.(event);
       if (event.type === "response.output_text.delta") {
         await handlers.onTextDelta?.(event.delta);
+      } else if (event.type === "response.output_item.done") {
+        streamedItems.push(event.item);
       } else if (event.type === "response.completed") {
         finalResponse = event.response;
       } else if (event.type === "response.failed") {
@@ -280,7 +312,7 @@ export class ResponsesRuntime implements ResponsesRuntimeLike {
     if (!finalResponse) {
       throw new Error("Responses API stream ended without completion");
     }
-    return finalResponse;
+    return withStreamedOutput(finalResponse, streamedItems);
   }
 }
 
@@ -296,6 +328,11 @@ export function runtimeFromModelBinding(
   // API), so force the chat path regardless of how the model name looks.
   if (isOpenRouterBinding(binding)) {
     return ChatCompletionsRuntime.fromModelBinding(agentConfig, binding);
+  }
+  // The ChatGPT backend serves Responses only, under plan-specific model names
+  // (`gpt-5.5`, `gpt-6-astra`) that the name test would send to chat.
+  if (isChatGptBinding(binding)) {
+    return ResponsesRuntime.fromModelBinding(agentConfig, binding);
   }
   return modelRequiresResponsesApi(model)
     ? ResponsesRuntime.fromModelBinding(agentConfig, binding)
@@ -313,6 +350,64 @@ export function isAnthropicModel(model: string): boolean {
 // model name isn't a reliable signal), mirroring the Rust runtime.
 export function isOpenRouterBinding(binding: ResponsesModelBinding): boolean {
   return (binding.baseUrl ?? "").includes("openrouter.ai");
+}
+
+// The ChatGPT backend completes a stream with an empty `output`, unlike the API
+// platform: the items arrived as `output_item.done` events. Without them the
+// turn ends with no assistant message.
+export function withStreamedOutput(
+  response: Response,
+  streamedItems: ResponseOutputItem[],
+): Response {
+  if (response.output.length > 0 || streamedItems.length === 0) {
+    return response;
+  }
+  return { ...response, output: streamedItems };
+}
+
+// A ChatGPT subscription binding: `exo login chatgpt` marks the credential, and
+// the base URL alone identifies one registered by hand.
+export function isChatGptBinding(binding: ResponsesModelBinding): boolean {
+  return (
+    binding.authMode === "chatgpt" ||
+    (binding.baseUrl ?? "").includes("chatgpt.com")
+  );
+}
+
+// The ChatGPT backend wants the account the token belongs to, and refuses
+// requests that don't announce the Responses beta.
+export function chatGptHeaders(accessToken?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "OpenAI-Beta": "responses=experimental",
+    originator: "exo",
+    session_id: crypto.randomUUID(),
+  };
+  const accountId = accessToken ? chatGptAccountId(accessToken) : undefined;
+  if (accountId) {
+    headers["chatgpt-account-id"] = accountId;
+  }
+  return headers;
+}
+
+// The account id is a claim inside the access token, so a login needs no extra
+// round trip to learn it.
+export function chatGptAccountId(accessToken: string): string | undefined {
+  const payload = accessToken.split(".")[1];
+  if (!payload) {
+    return undefined;
+  }
+  try {
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    const auth = claims["https://api.openai.com/auth"] as
+      | { chatgpt_account_id?: unknown }
+      | undefined;
+    const accountId = auth?.chatgpt_account_id;
+    return typeof accountId === "string" ? accountId : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function modelRequiresResponsesApi(model: string): boolean {

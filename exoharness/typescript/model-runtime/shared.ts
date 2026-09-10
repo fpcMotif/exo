@@ -31,7 +31,14 @@ export interface ResolvedLlmBinding {
   model: string;
   apiKey?: string;
   baseUrl?: string | null;
+  /** "chatgpt" when the credential is a ChatGPT subscription login. */
+  authMode: LlmAuthMode;
 }
+
+export type LlmAuthMode = "key" | "chatgpt";
+
+/** Responses endpoint that accepts ChatGPT subscription tokens. */
+export const CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/codex";
 
 export class AsyncQueue<T> {
   private readonly values: T[] = [];
@@ -248,6 +255,7 @@ export async function resolveLlmBinding(
     throw new Error(`registered model binding disappeared: ${name}`);
   }
   let apiKey: string | undefined;
+  let authMode: LlmAuthMode = "key";
   if (binding.secretId) {
     const secret = await context.exoharness.current.conversation.getSecret(
       binding.secretId,
@@ -255,16 +263,21 @@ export async function resolveLlmBinding(
     if (!secret) {
       throw new Error(`model secret does not exist for ${name}`);
     }
-    if (secret.type !== "key") {
-      throw new Error(`model secret must be a key secret for ${name}`);
+    if (secret.type === "key") {
+      apiKey = secret.value;
+    } else {
+      // `exo login chatgpt` stores the subscription tokens as an oauth secret;
+      // the access token goes in the same Authorization header a key uses.
+      apiKey = secret.accessToken;
+      authMode = "chatgpt";
     }
-    apiKey = secret.value;
   }
   return {
     name,
     model: binding.model,
     apiKey,
     baseUrl: binding.baseUrl ?? null,
+    authMode,
   };
 }
 

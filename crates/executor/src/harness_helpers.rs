@@ -225,11 +225,9 @@ pub(crate) async fn resolve_model_binding(
                 .ok_or_else(|| anyhow::anyhow!("model secret does not exist for {name}"))?;
             match secret {
                 Secret::Key { value } => Some(value),
-                Secret::Oauth { .. } => {
-                    return Err(anyhow::anyhow!(
-                        "model secret must be a key secret, got oauth for {name}"
-                    ));
-                }
+                // An account login (`exo login chatgpt`) authorizes the request
+                // with its access token, in the same header an API key uses.
+                Secret::Oauth { access_token, .. } => Some(access_token),
             }
         }
         None => None,

@@ -4,13 +4,17 @@ import type { Response } from "openai/resources/responses/responses";
 import {
   AnthropicRuntime,
   ChatCompletionsRuntime,
+  chatGptAccountId,
+  chatGptHeaders,
   isAnthropicModel,
+  isChatGptBinding,
   isOpenRouterBinding,
   modelRequiresResponsesApi,
   responseToLinguaEvents,
   responseToolCalls,
   runtimeFromModelBinding,
   ResponsesRuntime,
+  withStreamedOutput,
 } from "./responses";
 
 describe("model runtime dispatch", () => {
@@ -78,6 +82,66 @@ describe("model runtime dispatch", () => {
         baseUrl: "https://openrouter.ai/api/v1",
       }),
     ).toBeInstanceOf(ChatCompletionsRuntime);
+  });
+});
+
+describe("ChatGPT subscription bindings", () => {
+  const accessToken = [
+    "header",
+    Buffer.from(
+      JSON.stringify({
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct_1" },
+      }),
+    ).toString("base64url"),
+    "signature",
+  ].join(".");
+
+  it("recognizes a login by auth mode or by base URL", () => {
+    expect(isChatGptBinding({ authMode: "chatgpt" })).toBe(true);
+    expect(
+      isChatGptBinding({ baseUrl: "https://chatgpt.com/backend-api/codex" }),
+    ).toBe(true);
+    expect(isChatGptBinding({ authMode: "key", baseUrl: null })).toBe(false);
+  });
+
+  it("reads the account id out of the access token", () => {
+    expect(chatGptAccountId(accessToken)).toBe("acct_1");
+    expect(chatGptAccountId("not-a-jwt")).toBeUndefined();
+  });
+
+  it("announces the account and the Responses beta", () => {
+    const headers = chatGptHeaders(accessToken);
+    expect(headers["chatgpt-account-id"]).toBe("acct_1");
+    expect(headers["OpenAI-Beta"]).toBe("responses=experimental");
+    expect(headers.originator).toBe("exo");
+    expect(headers.session_id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("keeps the streamed items when the response completes empty", () => {
+    const item = {
+      id: "msg_1",
+      type: "message",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: "ok", annotations: [] }],
+    } as never;
+    const completed = { output: [] } as unknown as Response;
+
+    expect(withStreamedOutput(completed, [item]).output).toEqual([item]);
+    // An API-platform response already carries its output; leave it alone.
+    const populated = { output: [item] } as unknown as Response;
+    expect(withStreamedOutput(populated, []).output).toEqual([item]);
+  });
+
+  it("runs a codex model on the Responses runtime", () => {
+    expect(
+      runtimeFromModelBinding(undefined, {
+        model: "gpt-5.1-codex",
+        apiKey: accessToken,
+        baseUrl: "https://chatgpt.com/backend-api/codex",
+        authMode: "chatgpt",
+      }),
+    ).toBeInstanceOf(ResponsesRuntime);
   });
 });
 
