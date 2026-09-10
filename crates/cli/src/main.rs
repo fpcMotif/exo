@@ -1,4 +1,5 @@
 mod adapters;
+mod chatgpt;
 mod env;
 #[cfg(test)]
 mod env_tests;
@@ -589,6 +590,12 @@ enum Commands {
     Secret {
         #[command(subcommand)]
         command: SecretCommands,
+    },
+    /// Log in to a model provider that authenticates with an account instead of
+    /// an API key.
+    Login {
+        #[command(subcommand)]
+        command: chatgpt::LoginCommands,
     },
     /// Start an interactive REPL, creating a default agent and conversation when needed.
     Repl {
@@ -1249,6 +1256,13 @@ async fn main() -> Result<()> {
         pricing,
     )
     .await?;
+    if command_runs_turns(&cli.command) {
+        chatgpt::refresh_if_stale(
+            harness.exoharness_handle().as_ref(),
+            chatgpt::DEFAULT_SECRET_NAME,
+        )
+        .await?;
+    }
     match cli.command {
         Commands::FirecrackerBridge => {
             unreachable!("Firecracker bridge returns before harness startup")
@@ -2394,6 +2408,9 @@ async fn main() -> Result<()> {
                 println!("set secret {} ({})", name, id);
             }
         },
+        Commands::Login { command } => {
+            chatgpt::handle(harness.exoharness_handle().as_ref(), command).await?;
+        }
         Commands::Model { command } => match command {
             ModelCommands::List => {
                 let models = list_model_bindings(harness.exoharness_handle().as_ref()).await?;
@@ -2929,6 +2946,15 @@ async fn determine_harness_kind(
         .unwrap_or(HarnessKind::Basic))
 }
 
+/// Commands that drive a model, and so need a live ChatGPT access token.
+fn command_runs_turns(command: &Commands) -> bool {
+    match command {
+        Commands::Repl { .. } => true,
+        Commands::Conversation { command } => matches!(command, ConversationCommands::Send { .. }),
+        _ => false,
+    }
+}
+
 fn command_agent_ref(command: &Commands) -> Option<&str> {
     match command {
         Commands::Agent { command } => match command {
@@ -2965,6 +2991,7 @@ fn command_agent_ref(command: &Commands) -> Option<&str> {
         },
         Commands::Repl { agent, .. } => Some(agent.as_deref().unwrap_or(DEFAULT_REPL_SLUG)),
         Commands::Secret { .. }
+        | Commands::Login { .. }
         | Commands::FirecrackerBridge
         | Commands::Sandbox { .. }
         | Commands::Model { .. }
