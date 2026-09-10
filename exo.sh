@@ -36,6 +36,8 @@ SANDBOX_SCOPE="${EXO_SANDBOX_SCOPE:-}"
 SCHEDULER_INTERVAL_SECONDS="${EXO_SCHEDULER_INTERVAL_SECONDS:-10}"
 COMMAND="repl"
 USE_SANDBOX=true
+# Set by --no-sandbox, so a template default cannot switch the sandbox back on.
+USE_SANDBOX_EXPLICIT=false
 PULL_SANDBOX=false
 START_SCHEDULER="${EXO_START_SCHEDULER:-true}"
 START_ADAPTERS="${EXO_START_ADAPTERS:-true}"
@@ -260,7 +262,9 @@ apply_template_defaults() {
     return
   fi
 
-  USE_SANDBOX=true
+  if [[ "$USE_SANDBOX_EXPLICIT" != true ]]; then
+    USE_SANDBOX=true
+  fi
   PULL_SANDBOX=true
   START_SCHEDULER=true
   START_ADAPTERS=true
@@ -554,7 +558,10 @@ setup_sandbox() {
 
 setup_agent() {
   ensure_exo_bin
-  if [[ "$USE_SANDBOX" == true ]]; then
+  # Only the docker provider takes its image from the local docker/podman store.
+  # Every other provider (apple-container, smolvm, firecracker, the remote ones)
+  # resolves its own image, so requiring a docker CLI there is wrong.
+  if [[ "$USE_SANDBOX" == true && "$PROVIDER" == "docker" ]]; then
     ensure_sandbox_image
   fi
   ensure_agent
@@ -1468,6 +1475,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-sandbox)
       USE_SANDBOX=false
+      USE_SANDBOX_EXPLICIT=true
       shift
       ;;
     --env-file)
