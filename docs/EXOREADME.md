@@ -82,6 +82,42 @@ with no shell sandbox; create a conversation explicitly when you want tools.
 `--env` takes the variable name literally. Use `--value "$OPENAI_API_KEY"` if
 you intentionally want the shell to expand the value.
 
+### Log in with a ChatGPT subscription
+
+A ChatGPT plan can pay for turns instead of a metered API key:
+
+```bash
+./target/debug/exo login chatgpt
+./target/debug/exo repl --model chatgpt
+```
+
+`exo login chatgpt` opens the OpenAI sign-in page, keeps the tokens in the
+secret store as an OAuth secret, reads the model list the plan serves, and
+registers a model binding named `chatgpt` that points at
+`https://chatgpt.com/backend-api/codex`. A ChatGPT plan has its own model
+names (`gpt-5.5`, `gpt-6-astra`), not the API-key catalog. Options:
+
+- `--from-codex` skips the browser and imports the login `codex login` stored,
+- `--model <id>` picks the model (default: the first one the plan lists),
+- `--bind <name>` names the binding, and `--bind ""` registers none,
+- `--no-browser` prints the URL instead of opening a browser.
+
+The callback listens on `http://localhost:1455/auth/callback`, the only
+redirect OpenAI accepts for this client. Another sign-in already holding that
+port makes the login fail; stop it first.
+
+`exo login status` shows the account, plan, and the remaining token lifetime.
+Exo refreshes a token near expiry before a turn starts, and `exo login refresh`
+does it by hand.
+
+The same login also drives the Pi harness, which spends it through pi's
+`openai-codex` provider:
+
+```bash
+./target/debug/exo --harness exoharness/examples/typescript/pi-harness.ts \
+  agent create "Pi" --model chatgpt
+```
+
 For explicit control over agents, conversations, or a shell-enabled sandbox:
 
 ```bash

@@ -19,6 +19,27 @@ exo secret set openai --env OPENAI_API_KEY   # reads the variable name literally
 exo secret set openai --value "$OPENAI_API_KEY"  # stores the expanded value
 ```
 
+### Account logins
+
+Some providers authenticate an account instead of an API key. `exo login
+chatgpt` runs the OpenAI PKCE flow, stores the tokens as an OAuth secret, and
+registers a model binding that points at the ChatGPT backend, so turns bill a
+ChatGPT subscription:
+
+```bash
+exo login chatgpt              # sign in, store tokens, register the binding
+exo login chatgpt --from-codex # import the login the Codex CLI already holds
+exo login status               # account, plan, and token lifetime
+exo login refresh              # mint a new access token from the refresh token
+```
+
+The backend serves the Responses API only, refuses a stored response, and lists
+its own model names per plan, so the login reads that list and binds the first
+model on it.
+
+Exo refreshes a token near expiry before a turn starts, writes the new one as a
+fresh secret, and re-points the model bindings that used the old one.
+
 ## Bindings
 
 Bindings are **non-secret configuration that refer to secrets**:
