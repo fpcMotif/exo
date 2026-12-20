@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::stream;
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
@@ -12,6 +14,8 @@ use serde::de::DeserializeOwned;
 use tokio::fs;
 
 use crate::Result;
+
+const LIST_JSON_CONCURRENCY: usize = 16;
 
 #[derive(Clone)]
 pub(crate) struct BasicObjectStore {
@@ -152,16 +156,17 @@ impl BasicObjectStore {
         prefix: impl AsRef<Path>,
         suffix: &str,
     ) -> Result<Vec<T>> {
-        let mut values = Vec::new();
-        for key in self.list_keys(prefix).await? {
-            if !key.ends_with(suffix) {
-                continue;
-            }
-            if let Some(value) = self.get_json_if_exists::<T>(Path::new(&key)).await? {
-                values.push(value);
-            }
-        }
-        Ok(values)
+        let keys = self
+            .list_keys(prefix)
+            .await?
+            .into_iter()
+            .filter(|key| key.ends_with(suffix));
+        let values = stream::iter(keys)
+            .map(|key| async move { self.get_json_if_exists::<T>(Path::new(&key)).await })
+            .buffered(LIST_JSON_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(values.into_iter().flatten().collect())
     }
 }
 
@@ -178,4 +183,51 @@ fn normalize_path(path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_json_matching_suffix_keeps_key_order_and_filters_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BasicObjectStore::local_filesystem(root.path())
+            .await
+            .unwrap();
+        for index in (0..40u32).rev() {
+            store
+                .put_json(format!("items/{index:03}.json"), &index)
+                .await
+                .unwrap();
+        }
+        store.put_json("items/999.txt", &999u32).await.unwrap();
+
+        let values = store
+            .list_json_matching_suffix::<u32>("items", ".json")
+            .await
+            .unwrap();
+
+        assert_eq!(values, (0..40u32).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn list_json_matching_suffix_reports_decode_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BasicObjectStore::local_filesystem(root.path())
+            .await
+            .unwrap();
+        store.put_json("items/000.json", &1u32).await.unwrap();
+        store
+            .put_bytes("items/001.json", b"not json".to_vec())
+            .await
+            .unwrap();
+
+        let error = store
+            .list_json_matching_suffix::<u32>("items", ".json")
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("001.json"));
+    }
 }
